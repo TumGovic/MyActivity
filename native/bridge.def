@@ -1,0 +1,25 @@
+EXPORTS
+  ma_count
+  ma_name
+  ma_bind
+  ma_check_scopes
+  ma_start
+  ma_configure_runtime
+  ma_resume
+  ma_user_id
+  ma_bind_user
+  ma_save_blob
+  ma_revision
+  ma_expiry
+  ma_refresh
+  ma_poll
+  ma_reset
+  ma_current
+  ma_apply
+  ma_write_state
+  ma_handshake_stage
+  ma_stop
+  power_start
+  power_display
+  power_idle
+  power_stop

@@ -1,0 +1,10 @@
+* text=auto
+*.rs text eol=lf
+*.ps1 text eol=lf
+*.yml text eol=lf
+*.svg text eol=lf
+
+# Preserve exact upstream license text and the embedded notices.
+LICENSE -text -whitespace
+THIRD-PARTY-LICENSES.txt -text -whitespace
+THIRD-PARTY-NOTICES.md -text -whitespace

@@ -1,0 +1,26 @@
+# Build products and local tooling
+/target/
+/dist/
+/MyActivity.exe
+*.exe
+*.dll
+*.pdb
+*.lib
+*.obj
+/.vs/
+/.idea/
+/tests/.scratch/
+
+# Official SDK is developer-provided, never a repository asset
+/private-sdk/
+/.sdk/
+*.zip
+
+# Local state and development secrets
+.env
+.env.*
+*.dpapi
+profile.json
+locale.txt
+*.lnk
+*.log
