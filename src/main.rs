@@ -6,11 +6,13 @@ compile_error!("MyActivity requires Windows x64.");
 mod control;
 mod i18n;
 mod ipc;
+mod issue;
 mod model;
 mod platform;
 mod policy;
 mod runtime;
 mod sdk;
+mod session;
 mod signal;
 mod storage;
 mod terminal;
@@ -21,6 +23,7 @@ mod worker;
 use anyhow::{anyhow, bail, Result};
 use control::Scope;
 use i18n::{backend, Lang};
+use issue::Issue;
 use model::{Backend, Home, Install, Mode, Profile, Running, SessionReady, Stage, VERSION};
 use platform::{Platform, State};
 use std::io::{self, IsTerminal, Write};
@@ -73,13 +76,26 @@ impl Backend for App {
     fn home(&mut self) -> Result<Home> {
         let profile = storage::load(&self.paths)?;
         self.last_seen = Some(profile.clone());
+        let access = storage::has_grant(&self.paths, &profile);
+        let startup = state(self.platform.startup_state());
+        let worker = self.scope.state()?;
+        let issue = if worker == Running::Stopped {
+            match &access {
+                Err(_) => Some(Issue::Unreadable),
+                Ok(false) if startup == Install::Ready => Some(Issue::Missing),
+                _ => storage::worker_issue(&self.paths, &self.scope),
+            }
+        } else {
+            None
+        };
         Ok(Home {
             first_run: !self.welcome_seen && !self.paths.profile.exists(),
-            has_grant: storage::has_grant(&self.paths, &profile)?,
+            has_grant: access.unwrap_or(false),
             profile,
             plugin: state(self.platform.plugin_state()),
-            startup: state(self.platform.startup_state()),
-            worker: self.scope.state()?,
+            startup,
+            worker,
+            issue,
         })
     }
     fn save_settings(&mut self, profile: &Profile) -> Result<()> {

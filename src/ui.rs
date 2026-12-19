@@ -1,5 +1,6 @@
 /* This Source Code Form is subject to the Mozilla Public License, v. 2.0. */
 use crate::i18n::Lang;
+use crate::issue::Fault;
 use crate::model::{parse_id, Backend, Install, Mode, Running, Stage, Status};
 use crate::terminal::Ui;
 use anyhow::Result;
@@ -73,6 +74,7 @@ fn launch(ui: &Ui, b: &mut dyn Backend, title: &str, mode: Mode) -> Result<Optio
                         Stage::Approve => "Подтвердите подключение в Discord.",
                         Stage::Exchange => "Завершаем вход в Discord.",
                         Stage::Refresh => "Проверяем сохранённый доступ к Discord.",
+                        Stage::Retry => "Временная ошибка подключения. Скоро повторим.",
                         Stage::Connect => "Подключаемся к Discord.",
                         Stage::Ready => "Discord готов.",
                     },
@@ -90,14 +92,20 @@ fn launch(ui: &Ui, b: &mut dyn Backend, title: &str, mode: Mode) -> Result<Optio
         match result {
             Ok(_) => return Ok(Some(persisted)),
             Err(e) => {
-                if ui.choose(
-                    title,
-                    &ui.error(&e.to_string()),
-                    &[ui.t("Retry", "Повторить"), ui.t("Back", "Назад")],
-                    0,
-                )? != Some(0)
-                {
+                let issue = Fault::issue_in(&e);
+                let detail =
+                    issue.map_or_else(|| ui.error(&e.to_string()), |i| i.text(ui.lang).into());
+                let relink = mode == Mode::Linked && issue.is_some_and(|i| i.relink());
+                let action = if relink {
+                    ui.t("Relink Discord", "Перепривязать Discord")
+                } else {
+                    ui.t("Retry", "Повторить")
+                };
+                if ui.choose(title, &detail, &[action, ui.t("Back", "Назад")], 0)? != Some(0) {
                     return Ok(None);
+                }
+                if relink {
+                    return save_access(ui, b, action);
                 }
                 if !available(ui, b)? {
                     return Ok(None);
@@ -490,6 +498,18 @@ fn startup(ui: &Ui, b: &mut dyn Backend) -> Result<()> {
     }
     Ok(())
 }
+fn save_access(ui: &Ui, b: &mut dyn Backend, title: &str) -> Result<Option<bool>> {
+    if !available(ui, b)? || !consent(ui, true)? || !ensure_id(ui, b)? {
+        return Ok(None);
+    }
+    let mode = if b.home()?.profile.user_id.is_some() {
+        Mode::Relink
+    } else {
+        Mode::Connect
+    };
+    launch(ui, b, title, mode)
+}
+
 fn account(ui: &Ui, b: &mut dyn Backend) -> Result<()> {
     loop {
         let h = b.home()?;
@@ -523,13 +543,8 @@ fn account(ui: &Ui, b: &mut dyn Backend) -> Result<()> {
             ],
             0,
         )? {
-            Some(0) if available(ui, b)? && consent(ui, true)? && ensure_id(ui, b)? => {
-                let mode = if b.home()?.profile.user_id.is_some() {
-                    Mode::Relink
-                } else {
-                    Mode::Connect
-                };
-                if launch(ui, b, link, mode)? == Some(true) {
+            Some(0) => {
+                if save_access(ui, b, link)? == Some(true) {
                     ui.pause(
                         link,
                         ui.t(
@@ -539,7 +554,6 @@ fn account(ui: &Ui, b: &mut dyn Backend) -> Result<()> {
                     )?;
                 }
             }
-            Some(0) => {}
             Some(1) => {
                 edit_id(ui, b)?;
             }
@@ -599,7 +613,7 @@ pub fn run(b: &mut dyn Backend) -> Result<()> {
                 continue;
             }
         }
-        let status = format!(
+        let mut status = format!(
             "{}: {}   |   {}: {}   |   Game Signal: {}",
             ui.t("Helper", "Помощник"),
             running(&ui, h.worker),
@@ -607,6 +621,10 @@ pub fn run(b: &mut dyn Backend) -> Result<()> {
             install(&ui, h.startup),
             install(&ui, h.plugin)
         );
+        if let Some(issue) = h.issue {
+            status.push('\n');
+            status.push_str(issue.text(ui.lang));
+        }
         let helper = match h.worker {
             Running::Stopped => ui.t("Start helper", "Запустить помощник"),
             Running::Other => ui.t("Helper in another copy", "Помощник в другой копии"),
@@ -630,18 +648,44 @@ pub fn run(b: &mut dyn Backend) -> Result<()> {
         let result = (|| -> Result<()> {
             match response {
                 Some(0) => {
-                    if available(&ui, b)? && consent(&ui,false)? && ensure_id(&ui,b)? {
-                        let _ = launch(&ui, b, ui.t("Run once", "Запустить один раз"), Mode::Temporary)?;
+                    if available(&ui, b)? && consent(&ui, false)? && ensure_id(&ui, b)? {
+                        let _ = launch(
+                            &ui,
+                            b,
+                            ui.t("Run once", "Запустить один раз"),
+                            Mode::Temporary,
+                        )?;
                     }
                 }
                 Some(1) => match h.worker {
                     Running::Stopped if h.has_grant => {
-                        let _ = launch(&ui, b, ui.t("Start helper", "Запустить помощник"), Mode::Linked)?;
+                        let _ = launch(
+                            &ui,
+                            b,
+                            ui.t("Start helper", "Запустить помощник"),
+                            Mode::Linked,
+                        )?;
                     }
-                    Running::Stopped => ui.pause(
-                        ui.t("Start helper", "Запустить помощник"),
-                        ui.t("Link Discord first, or choose Run once for a temporary session.", "Сначала привяжите Discord или выберите «Запустить один раз» для временного сеанса."),
-                    )?,
+                    Running::Stopped => {
+                        let action = if h.profile.user_id.is_some() {
+                            ui.t("Relink Discord", "Перепривязать Discord")
+                        } else {
+                            ui.t("Link Discord", "Привязать Discord")
+                        };
+                        let detail = h.issue.map_or(
+                            ui.t("Link Discord first, or choose Run once for a temporary session.", "Сначала привяжите Discord или выберите «Запустить один раз» для временного сеанса."),
+                            |issue| issue.text(ui.lang),
+                        );
+                        if ui.choose(
+                            ui.t("Start helper", "Запустить помощник"),
+                            detail,
+                            &[action, ui.t("Back", "Назад")],
+                            0,
+                        )? == Some(0)
+                        {
+                            let _ = save_access(&ui, b, action)?;
+                        }
+                    }
                     Running::Other => {
                         let _ = available(&ui, b)?;
                     }
@@ -650,7 +694,8 @@ pub fn run(b: &mut dyn Backend) -> Result<()> {
                 Some(2) => rules(&ui, b)?,
                 Some(3) => startup(&ui, b)?,
                 Some(4) => account(&ui, b)?,
-                Some(5) => language(&mut ui,b)?, Some(6)=>setup(&ui,b)?,
+                Some(5) => language(&mut ui, b)?,
+                Some(6) => setup(&ui, b)?,
                 _ => {}
             }
             Ok(())

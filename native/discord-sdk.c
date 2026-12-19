@@ -31,12 +31,16 @@
     X(Discord_Client_Connect) \
     X(Discord_Client_Disconnect) \
     X(Discord_Client_GetStatus) \
+    X(Discord_Client_SetStatusChangedCallback) \
     X(Discord_Client_GetCurrentUser) \
     X(Discord_UserHandle_Id) \
     X(Discord_UserHandle_Status) \
     X(Discord_UserHandle_Drop) \
     X(Discord_ClientResult_Successful) \
     X(Discord_ClientResult_Type) \
+    X(Discord_ClientResult_Status) \
+    X(Discord_ClientResult_Retryable) \
+    X(Discord_ClientResult_RetryAfter) \
     X(Discord_ClientResult_Drop) \
     X(Discord_Client_SetOnlineStatus)
 
@@ -62,6 +66,15 @@ enum { WRITE_NONE, WRITE_PENDING, WRITE_OK, WRITE_FAILED };
 static int phase, active, failed_at, last_write, bound[sym_count], verifier_ready;
 static uint64_t client_id, expected_user;
 static Discord_Client client;
+/* An SDK queue can contain disconnect+ready in a single RunCallbacks. The
+ * worker must still discard the old connection's lease in that case. */
+static uint32_t connection_epoch;
+static void on_connection(Discord_Client_Status status, Discord_Client_Error error,
+    int32_t detail, void *unused) {
+    (void)error; (void)detail; (void)unused;
+    if (active && status != Discord_Client_Status_Ready) ++connection_epoch;
+}
+uint32_t ma_connection_epoch(void) { return connection_epoch; }
 static Discord_AuthorizationCodeVerifier verifier;
 
 /* Optional long-running mode. Enable only for the verified, authorized runtime. */
@@ -71,6 +84,9 @@ typedef char BlobLayout[(sizeof(DataBlob)==16) ? 1 : -1];
 typedef int (*ProtectFn)(DataBlob*,const uint16_t*,DataBlob*,void*,void*,uint32_t,DataBlob*);
 typedef int (*UnprotectFn)(DataBlob*,uint16_t**,DataBlob*,void*,void*,uint32_t,DataBlob*);
 typedef void *(*FreeWinFn)(void*);
+/* Closed, non-sensitive failure vocabulary shared with the Rust worker. */
+enum { RESULT_OTHER, RESULT_TRANSIENT, RESULT_REJECTED, RESULT_ABORTED, RESULT_RATE_LIMITED };
+static int failure_kind, retry_after_ms, rotated;
 static __typeof__(&Discord_Client_RefreshToken) refreshFn;
 static ProtectFn protectFn;
 static UnprotectFn unprotectFn;
@@ -130,14 +146,27 @@ static void release_string(Discord_String s, int wipe) {
 
 /* The supplied result owns its payload. The C++ wrapper also copies the
  * C handle and destroys its owned contents after calling the user's callback. */
-static int finish(Discord_ClientResult *result, int *aborted) {
-    if (aborted) *aborted = 0;
+static int finish(Discord_ClientResult *result, int *kind) {
+    if (kind) { *kind = RESULT_OTHER; retry_after_ms = 0; }
     if (!result) return 0;
     Discord_ClientResult copy = *result;
     int ok = (int)sdk.Discord_ClientResult_Successful(&copy);
-    /* Use only the typed abort category. Do not fetch error strings or bodies. */
-    if (!ok && aborted)
-        *aborted = sdk.Discord_ClientResult_Type(&copy) == Discord_ErrorType_Aborted;
+    if (!ok && kind) {
+        /* Do not inspect strings or OAuth response bodies. Honor the SDK's
+         * safe-to-retry verdict; a refresh request may already have rotated. */
+        int type = (int)sdk.Discord_ClientResult_Type(&copy);
+        int status = (int)sdk.Discord_ClientResult_Status(&copy);
+        if (type == Discord_ErrorType_Aborted) *kind = RESULT_ABORTED;
+        else if (status == 429) {
+            *kind = RESULT_RATE_LIMITED;
+            float seconds = sdk.Discord_ClientResult_RetryAfter(&copy);
+            retry_after_ms = !(seconds > 0) ? 5000
+                : seconds > 60 ? 60001 : (int)(seconds * 1000.0f) + 1;
+        } else if (type == Discord_ErrorType_AuthorizationFailed
+                || status == 400 || status == 401 || status == 403)
+            *kind = RESULT_REJECTED;
+        else if (sdk.Discord_ClientResult_Retryable(&copy)) *kind = RESULT_TRANSIENT;
+    }
     sdk.Discord_ClientResult_Drop(&copy);
     return ok;
 }
@@ -155,9 +184,10 @@ static void on_applied(Discord_ClientResult *result, void *user_data) {
 
 static void on_updated(Discord_ClientResult *result, void *user_data) {
     (void)user_data;
-    int ok = finish(result, NULL);
+    int kind;
+    int ok = finish(result, &kind);
     if (!active || phase != AUTHENTICATED) return;
-    if (!ok) { handshake_failed(0); return; }
+    if (!ok) { failure_kind = kind; handshake_failed(0); return; }
     phase = CONNECTING;
     if ((int)sdk.Discord_Client_GetStatus(&client)==DISCONNECTED) sdk.Discord_Client_Connect(&client);
 }
@@ -165,15 +195,27 @@ static void on_updated(Discord_ClientResult *result, void *user_data) {
 static void on_token(Discord_ClientResult *result, Discord_String access,
     Discord_String refresh, Discord_AuthorizationTokenType kind, int32_t expires,
     Discord_String scopes, void *user_data) {
-    (void)expires; (void)user_data;
-    int ok = finish(result, NULL);
+    (void)user_data;
+    int why;
+    int ok = finish(result, &why);
     if (active && (phase == EXCHANGE || phase == REFRESHING)) {
-        if (ok && (int)kind == BEARER && access.ptr && access.size) {
+        int renewed = phase == REFRESHING;
+        int valid_refresh = refresh.ptr && refresh.size && refresh.size <= PROVIDER_DATA_MAX;
+        /* A successful response rotates a previously verified grant even if
+         * updating/connecting the SDK afterwards fails. Preserve it separately. */
+        if (ok && valid_refresh) {
             accept_refresh(refresh, expires);
+            rotated = renewed;
+        }
+        if (ok && (!renewed || valid_refresh) && (int)kind == BEARER && access.ptr && access.size) {
+            access_expires = expires;
             phase = AUTHENTICATED;
             sdk.Discord_Client_UpdateToken(&client, kind, access,
                 on_updated, NULL, NULL);
-        } else handshake_failed(0);
+        } else {
+            failure_kind = why;
+            handshake_failed(0);
+        }
     }
     /* Raw OAuth strings stay in native memory; release callback-owned buffers. */
     release_string(scopes, 0);
@@ -184,8 +226,8 @@ static void on_token(Discord_ClientResult *result, Discord_String access,
 static void on_auth(Discord_ClientResult *result, Discord_String code,
     Discord_String uri, void *user_data) {
     (void)user_data;
-    int aborted;
-    int ok = finish(result, &aborted);
+    int why;
+    int ok = finish(result, &why);
     if (active && phase == AUTH) {
         if (ok && code.ptr && code.size && uri.ptr && uri.size) {
             Discord_String secret = {0};
@@ -196,7 +238,7 @@ static void on_auth(Discord_ClientResult *result, Discord_String code,
                     on_token, NULL, NULL);
             } else handshake_failed(0);
             release_string(secret, 1);
-        } else handshake_failed(aborted);
+        } else handshake_failed(why == RESULT_ABORTED);
     }
     if (verifier_ready) {
         sdk.Discord_AuthorizationCodeVerifier_Drop(&verifier);
@@ -211,6 +253,7 @@ int ma_start(uint64_t app, uint64_t user) {
     client_id = app; expected_user = user;
     sdk.Discord_Client_Init(&client);
     active = 1;
+    sdk.Discord_Client_SetStatusChangedCallback(&client,on_connection,NULL,NULL);
     sdk.Discord_Client_SetApplicationId(&client, client_id);
     sdk.Discord_Client_CreateAuthorizationCodeVerifier(&client, &verifier);
     verifier_ready = 1;
@@ -254,8 +297,9 @@ int ma_bind_user(uint64_t id) {
     return 1;
 }
 
-int ma_current(void) {
-    if (!active || phase != READY || (int)sdk.Discord_Client_GetStatus(&client) != SOCKET_READY) return -1;
+/* Read-only continuity observation during refresh; never authorizes a write. */
+int ma_observed(void) {
+    if (!active || !expected_user || (int)sdk.Discord_Client_GetStatus(&client) != SOCKET_READY) return -1;
     Discord_UserHandle user = {0};
     sdk.Discord_Client_GetCurrentUser(&client, &user);
     if (!user.opaque) return -1;
@@ -265,6 +309,8 @@ int ma_current(void) {
     sdk.Discord_UserHandle_Drop(&user);
     return status;
 }
+
+int ma_current(void) { return phase == READY ? ma_observed() : -1; }
 
 int ma_apply(int requested, int from) {
     if (phase != READY || last_write == WRITE_PENDING || requested == from) return 0;
@@ -279,6 +325,9 @@ int ma_apply(int requested, int from) {
 
 int ma_write_state(void) { return last_write; }
 int ma_handshake_stage(void) { return phase==FAILED ? failed_at : phase; }
+int ma_failure_kind(void) { return failure_kind; }
+int ma_retry_after_ms(void) { return retry_after_ms; }
+int ma_rotated(void) { return rotated; }
 void ma_stop(void) {
     if (!active) return;
     active = 0; phase = CLOSED;
@@ -314,19 +363,21 @@ int ma_revision(void) { return revision; }
 int ma_expiry(void) { return (int)access_expires; }
 
 static void request_refresh(void) {
+    rotated = 0; failure_kind = RESULT_OTHER; retry_after_ms = 0;
     Discord_String input = {refresh_memory, refresh_length};
     phase = REFRESHING;
     refreshFn(&client,client_id,input,on_token,NULL,NULL);
 }
 int ma_refresh(void) {
     if (!refreshFn || !refresh_length || !active || phase!=READY || last_write==WRITE_PENDING) return 0;
-    if ((int)sdk.Discord_Client_GetStatus(&client)!=SOCKET_READY) return 0;
+    if (ma_current() < 0) return 0;
     request_refresh();
     return 1;
 }
 
 int ma_save_blob(uint8_t *encrypted, uint32_t capacity) {
-    if (!protectFn || !freeWinFn || !encrypted || capacity > DPAPI_CIPHER_MAX || !refresh_length || ma_current()<0) return 0;
+    if (!protectFn || !freeWinFn || !encrypted || capacity > DPAPI_CIPHER_MAX
+            || !refresh_length || !expected_user || (!rotated && ma_current() < 0)) return 0;
     uint64_t scope[3] = {dpapi_magic,client_id,expected_user};
     DataBlob entropy = {sizeof scope,(uint8_t*)scope};
     DataBlob src = {refresh_length,refresh_memory}, dest = {0};
@@ -359,6 +410,7 @@ int ma_resume(uint64_t app, uint64_t user, uint8_t *encrypted, uint32_t size) {
     client_id=app; expected_user=user;
     sdk.Discord_Client_Init(&client);
     active=1;
+    sdk.Discord_Client_SetStatusChangedCallback(&client,on_connection,NULL,NULL);
     sdk.Discord_Client_SetApplicationId(&client,client_id);
     request_refresh();
     return 1;
@@ -369,5 +421,6 @@ int ma_reset(void) {
     sdk.Discord_ResetCallbacks();
     phase=INITIAL; failed_at=INITIAL; last_write=WRITE_NONE;
     revision=0; client_id=0; expected_user=0;
+    failure_kind=RESULT_OTHER; retry_after_ms=0; rotated=0;
     return 1;
 }

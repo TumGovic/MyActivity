@@ -2,8 +2,9 @@
 // Private inherited anonymous pipes. Only mode, consent/acceptance, and
 // coarse progress go over the pipe; never a token, profile or user ID.
 use crate::control::{Control, Scope};
+use crate::issue::{Fault, Issue};
 use crate::model::{Mode, SessionReady, Stage};
-use crate::storage::Paths;
+use crate::storage::{self, Paths};
 use crate::worker;
 use anyhow::{anyhow, bail, Result};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -43,6 +44,7 @@ fn stage_name(s: Stage) -> &'static str {
         Stage::Approve => "approval",
         Stage::Exchange => "exchange",
         Stage::Refresh => "refresh",
+        Stage::Retry => "retry",
         Stage::Connect => "connect",
         Stage::Ready => "ready",
     }
@@ -53,6 +55,7 @@ fn parse_stage(s: &str) -> Option<Stage> {
         "approval" => Stage::Approve,
         "exchange" => Stage::Exchange,
         "refresh" => Stage::Refresh,
+        "retry" => Stage::Retry,
         "connect" => Stage::Connect,
         "ready" => Stage::Ready,
         _ => return None,
@@ -83,6 +86,7 @@ enum Message {
     Stage(Stage),
     Permit,
     Ready(bool),
+    Fault(Issue),
     Error(String),
 }
 fn parse_message(s: &str) -> Option<Message> {
@@ -97,6 +101,9 @@ fn parse_message(s: &str) -> Option<Message> {
     }
     if let Some(name) = s.strip_prefix("stage ") {
         return parse_stage(name).map(Message::Stage);
+    }
+    if let Some(code) = s.strip_prefix("fault ") {
+        return Issue::parse(code).map(Message::Fault);
     }
     s.strip_prefix("error ").map(|e| Message::Error(clean(e)))
 }
@@ -140,7 +147,10 @@ pub fn launch(
             let Some(message) = parse_message(&message) else {
                 break;
             };
-            let end = matches!(message, Message::Ready(_) | Message::Error(_));
+            let end = matches!(
+                message,
+                Message::Ready(_) | Message::Fault(_) | Message::Error(_)
+            );
             if to_main.send(message).is_err() || end {
                 break;
             }
@@ -169,6 +179,7 @@ pub fn launch(
                     accepted = true;
                 }
                 Ok(Message::Ready(persisted)) if accepted => return Ok(SessionReady { persisted }),
+                Ok(Message::Fault(issue)) => return Err(Fault::stop(issue).into()),
                 Ok(Message::Error(message)) => bail!(
                     "{}",
                     if message.is_empty() {
@@ -229,7 +240,7 @@ fn writer(
     let control = Control::reserve(scope)?;
     let stopped = || grant.cancel.load(Ordering::Acquire) || control.stop();
     let pipe = std::cell::RefCell::new(out);
-    worker::run(
+    let result = worker::run(
         paths,
         mode,
         &stopped,
@@ -281,7 +292,12 @@ fn writer(
         &mut |live| {
             let _ = control.ready(live);
         },
-    )
+    );
+    let detached = grant.handed_off.load(Ordering::Acquire);
+    if mode != Mode::Temporary && (detached || mode == Mode::Linked) {
+        remember_result(paths, scope, &result);
+    }
+    result
 }
 pub fn child(paths: &Paths, scope: &Scope) -> Result<()> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
@@ -312,18 +328,54 @@ pub fn child(paths: &Paths, scope: &Scope) -> Result<()> {
     let result = writer(&mut out, mode, paths, scope, &grant);
     if !grant.handed_off.load(Ordering::Acquire) && !grant.cancel.load(Ordering::Acquire) {
         if let Err(e) = &result {
-            let _ = send(&mut out, &format!("error {}", clean(&e.to_string())));
+            let message = if let Some(issue) = Fault::issue_in(e) {
+                format!("fault {}", issue.code())
+            } else {
+                format!("error {}", clean(&e.to_string()))
+            };
+            let _ = send(&mut out, &message);
         }
     }
     result
 }
+fn remember_result(paths: &Paths, scope: &Scope, result: &Result<()>) {
+    storage::set_worker_issue(
+        paths,
+        scope,
+        result
+            .as_ref()
+            .err()
+            .map(|error| Fault::issue_in(error).unwrap_or(Issue::Other)),
+    );
+}
+
 pub fn background(paths: &Paths, scope: &Scope) -> Result<()> {
-    let profile = crate::storage::load(paths)?;
-    if !crate::storage::has_grant(paths, &profile)? {
-        return Ok(());
+    let access = (|| {
+        let profile = storage::load(paths)?;
+        storage::has_grant(paths, &profile).map_err(|_| Fault::stop(Issue::Unreadable).into())
+    })();
+    if !matches!(access, Ok(true)) {
+        // No saved access: never open OAuth at Windows sign-in. Also leave
+        // the live helper's result alone if this is a duplicate invocation.
+        if scope.state().ok() == Some(crate::model::Running::Stopped) {
+            let issue = access
+                .as_ref()
+                .err()
+                .and_then(Fault::issue_in)
+                .unwrap_or_else(|| {
+                    if access.is_ok() {
+                        Issue::Missing
+                    } else {
+                        Issue::Other
+                    }
+                });
+            storage::set_worker_issue(paths, scope, Some(issue));
+        }
+        return access.map(|_| ());
     }
     let control = Control::reserve(scope)?;
-    worker::run(
+    storage::set_worker_issue(paths, scope, Some(Issue::Interrupted));
+    let result = worker::run(
         paths,
         Mode::Background,
         &|| control.stop(),
@@ -336,7 +388,9 @@ pub fn background(paths: &Paths, scope: &Scope) -> Result<()> {
         &mut |live| {
             let _ = control.ready(live);
         },
-    )
+    );
+    remember_result(paths, scope, &result);
+    result
 }
 
 #[cfg(test)]
@@ -352,6 +406,15 @@ mod tests {
             Some(Message::Ready(true))
         ));
         assert!(parse_message("online 42").is_none());
+        assert!(matches!(
+            parse_message("fault rejected"),
+            Some(Message::Fault(Issue::Rejected))
+        ));
+        assert!(parse_message("fault rejected secret").is_none());
+        assert!(matches!(
+            parse_message("stage retry"),
+            Some(Message::Stage(Stage::Retry))
+        ));
         assert!(parse_message("permit\nother").is_none());
         assert_eq!(clean("release\n\r\u{1b}"), "release");
         assert!(line(&mut BufReader::new("x".repeat(513).as_bytes())).is_err());

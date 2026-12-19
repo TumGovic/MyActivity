@@ -7,6 +7,8 @@
 *.pdb
 *.lib
 *.obj
+*.exp
+*.exe.bak
 /.vs/
 /.idea/
 /tests/.scratch/
@@ -24,3 +26,4 @@ profile.json
 locale.txt
 *.lnk
 *.log
+worker-status-*.txt

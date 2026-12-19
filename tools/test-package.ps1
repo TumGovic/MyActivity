@@ -1,4 +1,4 @@
-﻿# This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+# This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 [CmdletBinding()]
 param([string]$Package)
 $ErrorActionPreference='Stop'
@@ -55,7 +55,9 @@ function No-AppState {
    Require (@(Get-ChildItem -LiteralPath $roaming -Force).Count -eq 0) 'Unexpected Windows Startup files.'
 }
 $version=Run-App '--version'
-Require ($version.Code -eq 0 -and $version.Out -match 'MyActivity 1\.0\.0 \(Rust\)') 'Unexpected EXE version.'
+$manifest=Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $root 'Cargo.toml')
+$packageVersion=[regex]::Match($manifest,'(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+Require ($packageVersion -and $version.Code -eq 0 -and $version.Out.Trim() -ceq "MyActivity $packageVersion (Rust)") 'Unexpected EXE version.'
 $x=Run-App '' ("No"+[char]10+"8"+[char]10)
 Require ($x.Code -eq 0 -and !$x.Error -and $x.Out.Contains('Configure MyActivity automatically?') -and $x.Out.Contains('MyActivity  /  Home')) 'Welcome No did not fall through to Home.'
 $helper=if($x.Out.Contains('Helper in another copy')){'Helper in another copy'}else{'Start helper'}
@@ -107,6 +109,7 @@ Require (!$ru.Out.Contains([string][char]27)) 'Russian fallback emitted ANSI.'
 $ru=Run-App '' ("2"+[char]10+"8"+[char]10)
 Require ($ru.Code -eq 0 -and !$ru.Error -and $ru.Out.Contains('Настроить MyActivity автоматически?')) 'Russian language did not survive re-opening.'
 $ru=Run-App '--help'
+Require ($ru.Out.Contains("MyActivity $packageVersion (Rust)")) 'Localized help did not show the package version.'
 Require ($ru.Code -eq 0 -and $ru.Out.Contains('Откройте MyActivity.exe')) 'Localized CLI help did not use the saved language.'
 $pref=Join-Path $local 'MyActivityRust\presence-v1'
 $prefFiles=@(Get-ChildItem -LiteralPath $pref -Force -File)

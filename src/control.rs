@@ -113,6 +113,10 @@ impl Scope {
     fn name(&self, suffix: &str) -> String {
         format!("{}-{suffix}", self.0)
     }
+    pub fn issue_file(&self) -> String {
+        let hash = &self.0[self.0.len() - 24..];
+        format!("worker-status-{hash}.txt")
+    }
     pub fn state(&self) -> Result<Running> {
         if let Some(stop) = existing(&self.name("stop"), WAIT_ACCESS, false)? {
             if stop.is_set() {

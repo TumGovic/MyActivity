@@ -15,9 +15,14 @@ EXPORTS
   ma_poll
   ma_reset
   ma_current
+  ma_observed
+  ma_connection_epoch
   ma_apply
   ma_write_state
   ma_handshake_stage
+  ma_failure_kind
+  ma_retry_after_ms
+  ma_rotated
   ma_stop
   power_start
   power_display

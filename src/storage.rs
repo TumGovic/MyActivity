@@ -136,7 +136,9 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+use crate::control::Scope;
 use crate::i18n::Lang;
+use crate::issue::Issue;
 use crate::model::{parse_id, Profile, Status};
 use serde::{Deserialize, Serialize};
 
@@ -322,6 +324,35 @@ pub fn read_grant(paths: &Paths, profile: &Profile) -> Result<Option<Zeroizing<V
     read_bounded(&path, MAX_GRANT)
         .map_err(|_| anyhow!("Saved authorization is invalid. Choose Relink Discord."))
 }
+/// Replace a previously user-approved grant, never create or change an account binding.
+pub fn persist_rotation(paths: &Paths, prior: &Profile, cipher: &[u8]) -> Result<()> {
+    if cipher.is_empty() || cipher.len() > MAX_GRANT {
+        bail!("Windows could not encrypt Discord authorization.");
+    }
+    let _guard = lock(&paths.dir)?;
+    let current = load(paths)?;
+    if !same_binding(&current, prior) || !has_grant(paths, &current)? {
+        bail!("Discord account settings changed during sign-in. Reopen MyActivity and retry.");
+    }
+    let path = vault(paths, &current).ok_or_else(|| anyhow!(BAD_PROFILE))?;
+    atomic_replace(&path, cipher)
+}
+
+pub fn worker_issue(paths: &Paths, scope: &Scope) -> Option<Issue> {
+    let path = paths.dir.join(scope.issue_file());
+    let bytes = read_bounded(&path, 24).ok().flatten()?;
+    Issue::parse(std::str::from_utf8(&bytes).ok()?.trim_end_matches('\n'))
+}
+
+/// One bounded, private result per executable, no IDs, credentials or provider text.
+pub fn set_worker_issue(paths: &Paths, scope: &Scope, issue: Option<Issue>) {
+    if !paths.dir.is_dir() {
+        return; // Don't create an application profile just to record a no-op boot.
+    }
+    let path = paths.dir.join(scope.issue_file());
+    let _ = atomic_replace(&path, issue.map_or(b"ok", |value| value.code().as_bytes()));
+}
+
 pub fn persist_grant(
     paths: &Paths,
     prior: &Profile,
@@ -402,7 +433,7 @@ pub fn save_locale(paths: &Paths, value: Lang) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const TEST_APP: u64 = 1_000_000_000_000_000_001;
     const SECOND_APP: u64 = 1_000_000_000_000_000_002;
@@ -437,6 +468,14 @@ mod tests {
         next.app_id = TEST_APP;
         save_settings(p, &before, &next).unwrap();
         load(p).unwrap()
+    }
+    pub(crate) fn with_bound_test_profile(test: impl FnOnce(&Paths, &Profile)) {
+        let f = Fixture::new();
+        let initial = configured(&f.1);
+        assert!(
+            persist_grant(&f.1, &initial, TEST_ACCOUNT, b"old fixture blob", &|| false).unwrap()
+        );
+        test(&f.1, &load(&f.1).unwrap());
     }
     #[test]
     fn locale_independent_of_profile_and_first_run() {
@@ -477,6 +516,52 @@ mod tests {
         wire.app_id = Some("18446744073709551616".into());
         atomic_replace(&p.profile, &serde_json::to_vec(&wire).unwrap()).unwrap();
         assert!(load(p).is_err());
+    }
+    #[test]
+    fn saved_rotation_is_atomic_and_never_switches_binding() {
+        let f = Fixture::new();
+        let p = &f.1;
+        let initial = configured(p);
+        assert!(persist_rotation(p, &initial, b"cannot create binding").is_err());
+        assert!(persist_grant(p, &initial, TEST_ACCOUNT, b"original fixture", &|| false).unwrap());
+        let bound = load(p).unwrap();
+        let original_profile = fs::read(&p.profile).unwrap();
+        persist_rotation(p, &bound, b"rotated fixture").unwrap();
+        assert_eq!(fs::read(&p.profile).unwrap(), original_profile);
+        assert_eq!(
+            read_grant(p, &bound).unwrap().unwrap().as_slice(),
+            b"rotated fixture"
+        );
+        assert!(persist_grant(p, &bound, TEST_ACCOUNT_2, b"new binding", &|| false).unwrap());
+        assert!(persist_rotation(p, &bound, b"stale writer").is_err());
+        assert_eq!(
+            read_grant(p, &bound).unwrap().unwrap().as_slice(),
+            b"rotated fixture"
+        );
+        let current = load(p).unwrap();
+        assert_eq!(
+            read_grant(p, &current).unwrap().unwrap().as_slice(),
+            b"new binding"
+        );
+    }
+    #[test]
+    fn last_worker_issue_is_scoped_and_contains_only_fixed_code() {
+        let fixture = Fixture::new();
+        let p = &fixture.1;
+        let first = Scope::new(Path::new("C:/A/MyActivity.exe"), &p.profile);
+        let second = Scope::new(Path::new("C:/B/MyActivity.exe"), &p.profile);
+        set_worker_issue(p, &first, Some(Issue::Rejected));
+        assert!(!p.dir.exists());
+        configured(p);
+        set_worker_issue(p, &first, Some(Issue::Rejected));
+        assert_eq!(worker_issue(p, &first), Some(Issue::Rejected));
+        assert_eq!(worker_issue(p, &second), None);
+        assert_eq!(
+            fs::read(p.dir.join(first.issue_file())).unwrap(),
+            b"rejected"
+        );
+        set_worker_issue(p, &first, None);
+        assert_eq!(worker_issue(p, &first), None);
     }
     #[test]
     fn cancellation_and_relink_preserve_settings_and_bind_exact_id() {

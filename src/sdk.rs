@@ -113,9 +113,14 @@ impl Native {
                 refresh: bridge.function(c"ma_refresh")?,
                 reset: bridge.function(c"ma_reset")?,
                 current: bridge.function(c"ma_current")?,
+                observed: bridge.function(c"ma_observed")?,
+                epoch: bridge.function(c"ma_connection_epoch")?,
                 apply: bridge.function(c"ma_apply")?,
                 write_state: bridge.function(c"ma_write_state")?,
                 handshake_stage: bridge.function(c"ma_handshake_stage")?,
+                failure_kind: bridge.function(c"ma_failure_kind")?,
+                retry_after_ms: bridge.function(c"ma_retry_after_ms")?,
+                rotated: bridge.function(c"ma_rotated")?,
                 stop: bridge.function(c"ma_stop")?,
             };
             let off = bridge.function(c"power_display")?;
@@ -185,8 +190,13 @@ pub struct Api {
     pub refresh: unsafe extern "C" fn() -> i32,
     pub reset: unsafe extern "C" fn() -> i32,
     pub current: unsafe extern "C" fn() -> i32,
+    pub observed: unsafe extern "C" fn() -> i32,
+    pub epoch: unsafe extern "C" fn() -> u32,
     pub apply: unsafe extern "C" fn(i32, i32) -> i32,
     pub write_state: unsafe extern "C" fn() -> i32,
     pub handshake_stage: unsafe extern "C" fn() -> i32,
+    pub failure_kind: unsafe extern "C" fn() -> i32,
+    pub retry_after_ms: unsafe extern "C" fn() -> i32,
+    pub rotated: unsafe extern "C" fn() -> i32,
     pub stop: unsafe extern "C" fn(),
 }

@@ -67,6 +67,7 @@ pub struct Home {
     pub plugin: Install,
     pub startup: Install,
     pub worker: Running,
+    pub issue: Option<crate::issue::Issue>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,6 +84,7 @@ pub enum Stage {
     Approve,
     Exchange,
     Refresh,
+    Retry,
     Connect,
     Ready,
 }
@@ -93,6 +95,7 @@ impl Stage {
             Self::Approve => "Approve the connection in Discord.",
             Self::Exchange => "Finishing Discord sign-in.",
             Self::Refresh => "Checking saved Discord access.",
+            Self::Retry => "Temporary connection error. Retrying shortly.",
             Self::Connect => "Connecting to Discord.",
             Self::Ready => "Discord is ready.",
         }
